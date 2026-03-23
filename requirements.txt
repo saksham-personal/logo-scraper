@@ -1,0 +1,6 @@
+patchright
+openpyxl
+requests
+Pillow
+customtkinter
+PyMuPDF
