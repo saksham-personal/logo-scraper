@@ -31,10 +31,16 @@ with st.sidebar:
     export_name = st.text_input("Output filename", value="logos.xlsx")
 
     if st.button("Start Scraping", type="primary"):
-        queries = [q.strip() for q in queries_input.split(",") if q.strip()]
+        raw_queries = queries_input.replace(",", "\n")
+        queries = [q.strip() for q in raw_queries.split("\n") if q.strip()]
         if not queries:
             st.error("Enter at least one company name.")
         else:
+            if os.path.exists(SELECTIONS_FILE):
+                try:
+                    os.remove(SELECTIONS_FILE)
+                except OSError:
+                    pass
             st.session_state["queries"] = queries
             st.session_state["phase"] = "scraping"
 
@@ -46,7 +52,7 @@ if st.session_state.get("phase") == "scraping":
 
     with st.spinner("Waiting for you to finish selecting in the browser..."):
         result = subprocess.run(
-            [sys.executable, "scraper.py", ",".join(queries)],
+            [sys.executable, "scraper.py", "\n".join(queries)],
             capture_output=True,
             text=True,
             cwd=PROJECT_DIR,

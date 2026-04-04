@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pip install:*)",
+      "Bash(python -m patchright install chromium)",
+      "Bash(python scraper.py \"dettol logo\")",
+      "Bash(python -c \":*)",
+      "mcp__Claude_Preview__preview_start"
+    ]
+  }
+}
