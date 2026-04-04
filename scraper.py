@@ -55,8 +55,8 @@ JS_OVERLAY = r"""
             </div>
             
             <div style="display:flex;gap:8px;margin-top:2px">
-                <button id="sp-prev" ${ENABLE_PREV ? '' : 'disabled'} style="background:rgba(255,255,255,0.15);color:${ENABLE_PREV ? '#f5f5f5' : '#666'};border:none;padding:10px;border-radius:8px;cursor:${ENABLE_PREV ? 'pointer' : 'not-allowed'};flex:1;font-weight:600;transition:0.2s">&#8592; Prev</button>
-                <button id="sp-next" ${ENABLE_NEXT ? '' : 'disabled'} style="background:rgba(255,255,255,0.15);color:${ENABLE_NEXT ? '#f5f5f5' : '#666'};border:none;padding:10px;border-radius:8px;cursor:${ENABLE_NEXT ? 'pointer' : 'not-allowed'};flex:1;font-weight:600;transition:0.2s">Next &#8594;</button>
+                <button id="sp-prev" ${ENABLE_PREV ? '' : 'disabled'} style="background:rgba(255,255,255,0.15);color:${ENABLE_PREV ? '#f5f5f5' : '#666'};border:none;padding:8px;border-radius:8px;cursor:${ENABLE_PREV ? 'pointer' : 'not-allowed'};flex:1;font-weight:600;transition:0.2s">&#8592; Prev</button>
+                <button id="sp-next" ${ENABLE_NEXT ? '' : 'disabled'} style="background:rgba(255,255,255,0.15);color:${ENABLE_NEXT ? '#f5f5f5' : '#666'};border:none;padding:8px;border-radius:8px;cursor:${ENABLE_NEXT ? 'pointer' : 'not-allowed'};flex:1;font-weight:600;transition:0.2s">Next &#8594;</button>
             </div>
             <button id="sp-done" style="background:linear-gradient(135deg, rgb(183,85,48), rgb(147,105,70));color:#fff;border:none;
                 padding:12px;border-radius:8px;cursor:pointer;font-size:14px;
@@ -108,7 +108,7 @@ JS_OVERLAY = r"""
     document.getElementById('sp-prev').addEventListener('click', () => setAction('prev'));
     document.getElementById('sp-next').addEventListener('click', () => setAction('next'));
     document.getElementById('sp-done').addEventListener('click', () => setAction('done'));
-
+    
     const tooltip = document.createElement('div');
     tooltip.id = 'scraper-tooltip';
     tooltip.style.cssText = `
@@ -267,7 +267,7 @@ JS_OVERLAY = r"""
 """
 
 
-def interactive_scrape(queries):
+def interactive_scrape(queries, suffix="logo"):
     all_selections = {}
 
     with sync_playwright() as p:
@@ -281,11 +281,11 @@ def interactive_scrape(queries):
         )
         print(f"[INFO] Browser ready. Processing {len(queries)} queries...", flush=True)
         page = context.new_page()
-
         idx = 0
         while idx < len(queries):
             query = queries[idx]
-            search_query = f"{query.strip()} logo"
+            clean_q = query.strip()
+            search_query = f"{clean_q} {suffix}".strip()
             url = f"https://www.google.com/search?udm=2&q={urllib.parse.quote(search_query)}"
 
             print(f"[DEBUG] Navigating to Google Images for: '{query.strip()}'", flush=True)
@@ -362,16 +362,19 @@ def interactive_scrape(queries):
 
 if __name__ == "__main__":
     import sys
+    import json
 
     if len(sys.argv) < 2:
-        print("Usage: python scraper.py \"dettol\\napple\"")
+        print("Usage: scraper.py 'Query1\\nQuery2' [suffix]")
         sys.exit(1)
 
     raw = sys.argv[1]
     queries = [q.strip() for q in raw.split("\n") if q.strip()]
 
-    print(f"[INFO] Starting interactive scrape for {len(queries)} queries: {queries}", flush=True)
-    results = interactive_scrape(queries)
+    suffix = sys.argv[2] if len(sys.argv) > 2 else "logo"
+
+    print(f"[INFO] Starting interactive scrape for {len(queries)} queries with suffix: '{suffix}'", flush=True)
+    results = interactive_scrape(queries, suffix)
 
     # Save to JSON file
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:

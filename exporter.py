@@ -8,10 +8,10 @@ import base64
 import io
 
 import fitz  # PyMuPDF — SVG → PNG conversion
-import requests
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as XlImage
 from openpyxl.drawing.spreadsheet_drawing import TwoCellAnchor, AnchorMarker
+from openpyxl.styles import PatternFill, Font
 from openpyxl.utils.units import pixels_to_EMU
 from PIL import Image as PILImage
 
@@ -35,24 +35,70 @@ def _is_whitish(color):
 
 
 def _flood_fill_transparent(img, start_x, start_y, tolerance):
+    """Scanline flood fill — O(height) memory instead of O(pixels)."""
     pixels = img.load()
     w, h = img.size
     target_color = pixels[start_x, start_y]
     if len(target_color) == 4 and target_color[3] == 0:
         return 0
-    visited = set()
-    stack = [(start_x, start_y)]
+
     filled = 0
+    visited = set()
+    # Stack contains (x, y) seed points; we expand horizontally from each
+    stack = [(start_x, start_y)]
+
     while stack:
-        x, y = stack.pop()
-        if (x, y) in visited or x < 0 or x >= w or y < 0 or y >= h:
+        sx, sy = stack.pop()
+        if sy < 0 or sy >= h or (sx, sy) in visited:
             continue
-        visited.add((x, y))
-        px = pixels[x, y]
-        if _color_distance(px, target_color) <= tolerance:
-            pixels[x, y] = (px[0], px[1], px[2], 0)
+
+        # Find leftmost pixel in this row that matches
+        lx = sx
+        while lx > 0 and _color_distance(pixels[lx - 1, sy], target_color) <= tolerance:
+            lx -= 1
+
+        # Find rightmost pixel in this row that matches
+        rx = sx
+        while rx < w - 1 and _color_distance(pixels[rx + 1, sy], target_color) <= tolerance:
+            rx += 1
+
+        # Fill the entire span and look for seeds in rows above/below
+        above_seed = False
+        below_seed = False
+
+        for x in range(lx, rx + 1):
+            if (x, sy) in visited:
+                continue
+            px = pixels[x, sy]
+            if _color_distance(px, target_color) > tolerance:
+                above_seed = False
+                below_seed = False
+                continue
+
+            visited.add((x, sy))
+            pixels[x, sy] = (px[0], px[1], px[2], 0)
             filled += 1
-            stack.extend([(x+1, y), (x-1, y), (x, y+1), (x, y-1)])
+
+            # Check row above — only push a seed at span transitions
+            if sy > 0:
+                above_px = pixels[x, sy - 1]
+                if _color_distance(above_px, target_color) <= tolerance and (x, sy - 1) not in visited:
+                    if not above_seed:
+                        stack.append((x, sy - 1))
+                        above_seed = True
+                else:
+                    above_seed = False
+
+            # Check row below
+            if sy < h - 1:
+                below_px = pixels[x, sy + 1]
+                if _color_distance(below_px, target_color) <= tolerance and (x, sy + 1) not in visited:
+                    if not below_seed:
+                        stack.append((x, sy + 1))
+                        below_seed = True
+                else:
+                    below_seed = False
+
     return filled
 
 
@@ -118,13 +164,13 @@ def _maybe_convert_svg(raw_bytes):
     stripped = raw_bytes.lstrip()
     if stripped.startswith(b"<svg") or stripped.startswith(b"<?xml"):
         raw_bytes = _inline_svg_css(raw_bytes)
-        doc = fitz.open(stream=raw_bytes, filetype="svg")
-        pix = doc[0].get_pixmap(matrix=fitz.Matrix(3, 3))
-        return pix.tobytes("png")
+        with fitz.open(stream=raw_bytes, filetype="svg") as doc:
+            pix = doc[0].get_pixmap(matrix=fitz.Matrix(3, 3))
+            return pix.tobytes("png")
     return raw_bytes
 
 
-def _remove_bg_and_crop(img_bytes, do_edit=True):
+def _remove_bg_and_crop(img_bytes, do_edit=True, min_tolerance=18):
     if not do_edit:
         # No processing — return the raw downloaded image as-is
         buf = io.BytesIO(img_bytes)
@@ -149,14 +195,14 @@ def _remove_bg_and_crop(img_bytes, do_edit=True):
 
             # ── Safety check: does this corner match the dominant bg color?
             # If not, the logo is probably touching this corner — skip it!
-            if _color_distance(corner_px, dominant_color) > BG_TOLERANCE:
+            if _color_distance(corner_px, dominant_color) > min_tolerance:
                 continue
 
             # ── Only flood-fill whitish / light backgrounds
             if not _is_whitish(corner_px):
                 continue
 
-            filled = _flood_fill_transparent(img, cx, cy, BG_TOLERANCE)
+            filled = _flood_fill_transparent(img, cx, cy, min_tolerance)
 
             # ── Sanity check: if we just erased > 85% of the image,
             # something went wrong (the logo IS the background color).
@@ -180,23 +226,27 @@ def _remove_bg_and_crop(img_bytes, do_edit=True):
     buf.seek(0)
     return buf
 
-
-
+import asyncio
+import aiohttp
 import time
 import random
+import zipfile
 
-def _download_image(url, thumb_base64=None):
+DOWNLOAD_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"}
+
+
+async def _download_image_async(session, url, thumb_base64=None):
+    """Download image with 3 retries, fallback to thumbnail."""
     if url:
         for attempt in range(3):
             try:
-                resp = requests.get(url, timeout=15, headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"
-                })
-                resp.raise_for_status()
-                return resp.content, False
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=15),
+                                       headers=DOWNLOAD_HEADERS) as resp:
+                    resp.raise_for_status()
+                    return await resp.read(), False
             except Exception:
                 if attempt < 2:
-                    time.sleep(random.uniform(0.25, 0.5))
+                    await asyncio.sleep(random.uniform(0.25, 0.5))
 
     if thumb_base64 and thumb_base64.startswith("data:image"):
         try:
@@ -208,12 +258,42 @@ def _download_image(url, thumb_base64=None):
     return None, False
 
 
+def _process_image(raw_bytes, do_edit, bg_tolerance=18):
+    """CPU-bound image processing (SVG conversion, bg removal, crop)."""
+    raw_bytes = _maybe_convert_svg(raw_bytes)
+    PILImage.open(io.BytesIO(raw_bytes)).verify()
+    return _remove_bg_and_crop(raw_bytes, do_edit=do_edit, min_tolerance=bg_tolerance)
 
 
-import concurrent.futures
+async def _download_and_process(session, item, loop, bg_tolerance=18):
+    """Download one image and process it. Returns (item, result, used_thumb)."""
+    raw_bytes, used_thumb = await _download_image_async(
+        session, item.get("highResUrl"), item.get("thumbSrc")
+    )
+    if not raw_bytes:
+        return item, None, used_thumb
+
+    try:
+        # Run CPU-heavy image processing in a thread to avoid blocking the event loop
+        img_buf = await loop.run_in_executor(
+            None, _process_image, raw_bytes, item.get("editImage", True), bg_tolerance
+        )
+        return item, img_buf, used_thumb
+    except Exception as e:
+        return item, e, used_thumb
+
+
 import os
 
-def export_with_images(selections, filename="logos.xlsx", progress_cb=None):
+def export_with_images(selections, filename="logos.xlsx", progress_cb=None, export_formats=None, max_workers=None, bg_tolerance=18):
+    if export_formats is None:
+        export_formats = ["excel"]
+    if max_workers is None or int(max_workers) < 1:
+        max_workers = os.cpu_count() or 12
+    else:
+        max_workers = int(max_workers)
+    bg_tolerance = int(bg_tolerance)
+
     wb = Workbook()
     ws = wb.active
     ws.title = "Logos"
@@ -233,45 +313,59 @@ def export_with_images(selections, filename="logos.xlsx", progress_cb=None):
         img_counter = 1
         for img_data in images:
             img_data['query_name'] = query
-            # Rename label as {QUERY}_{No} 
             safe_q = re.sub(r'[^a-zA-Z0-9_]', '', query.strip().replace(' ', '_'))
             img_data['xl_name'] = f"{safe_q}_{img_counter}"
             img_counter += 1
             tasks_list.append(img_data)
 
     total = len(tasks_list)
-    done_count = 0
 
-    def process_item(item):
-        raw_bytes, used_thumb = _download_image(item.get("highResUrl"), item.get("thumbSrc"))
-        if not raw_bytes:
-            return item, None, used_thumb
-            
-        try:
-            raw_bytes = _maybe_convert_svg(raw_bytes)
-            PILImage.open(io.BytesIO(raw_bytes)).verify()
-            img_buf = _remove_bg_and_crop(raw_bytes, do_edit=item.get("editImage", True))
-            return item, img_buf, used_thumb
-        except Exception as e:
-            return item, e, used_thumb
+    async def _run_all():
+        connector = aiohttp.TCPConnector(limit=max_workers)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            loop = asyncio.get_event_loop()
+            tasks = [_download_and_process(session, item, loop, bg_tolerance) for item in tasks_list]
+            results = []
+            done_count = 0
+            for coro in asyncio.as_completed(tasks):
+                result = await coro
+                done_count += 1
+                item = result[0]
+                query = item["query_name"]
+                print(f"[DEBUG]   [{done_count}/{total}] Processed '{query}'", flush=True)
+                if progress_cb:
+                    progress_cb(done_count, total, query)
+                results.append(result)
+            return results
 
-    results = []
-    max_workers = os.cpu_count() or 4
-    
-    print(f"[INFO] Starting {max_workers} concurrent download threads...", flush=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        for item, img_buf_or_err, used_thumb in executor.map(process_item, tasks_list):
-            done_count += 1
-            query = item["query_name"]
-            msg = f"[DEBUG]   [{done_count}/{total}] Processed '{query}'"
-            print(msg, flush=True)
-            if progress_cb:
-                progress_cb(done_count, total, query)
-                
-            results.append((item, img_buf_or_err, used_thumb))
+    print(f"[INFO] Starting async downloads ({max_workers} concurrent) | BG Tol: {bg_tolerance}...", flush=True)
+
+    # Run the async event loop from this sync context
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            # We're inside an existing loop (shouldn't happen, but handle it)
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                results = pool.submit(lambda: asyncio.run(_run_all())).result()
+        else:
+            results = loop.run_until_complete(_run_all())
+    except RuntimeError:
+        results = asyncio.run(_run_all())
 
     row = 2
     image_names = []
+    stats = {"success": 0, "thumb_fallback": 0, "errors": 0, "failed_queries": []}
+
+    YELLOW_FILL = PatternFill(start_color="FFFFCC00", end_color="FFFFCC00", fill_type="solid")
+    RED_FILL = PatternFill(start_color="FFFF4444", end_color="FFFF4444", fill_type="solid")
+    WHITE_FONT = Font(color="FFFFFFFF", bold=True)
+    
+    base_path = os.path.splitext(filename)[0]
+    zip_path = base_path + ".zip"
+    zf = None
+    if "zip" in export_formats:
+        zf = zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED)
     
     for item, img_buf_or_err, used_thumb in results:
         query = item["query_name"]
@@ -284,9 +378,40 @@ def export_with_images(selections, filename="logos.xlsx", progress_cb=None):
         
         if isinstance(img_buf_or_err, Exception):
             ws.cell(row=row, column=2, value=f"Error: {img_buf_or_err}")
+            # Red background for errors
+            for col in range(1, 4):
+                ws.cell(row=row, column=col).fill = RED_FILL
+                ws.cell(row=row, column=col).font = WHITE_FONT
+            stats["errors"] += 1
+            stats["failed_queries"].append(query)
+            print(f"[ERROR] Failed to process '{query}': {img_buf_or_err}", flush=True)
         elif img_buf_or_err is None:
             ws.cell(row=row, column=2, value="(download failed)")
+            for col in range(1, 4):
+                ws.cell(row=row, column=col).fill = RED_FILL
+                ws.cell(row=row, column=col).font = WHITE_FONT
+            stats["errors"] += 1
+            stats["failed_queries"].append(query)
+            print(f"[ERROR] Download completely failed for '{query}'", flush=True)
         else:
+            # Yellow background for thumbnail fallback
+            if used_thumb:
+                for col in range(1, 4):
+                    ws.cell(row=row, column=col).fill = YELLOW_FILL
+                stats["thumb_fallback"] += 1
+                print(f"[WARN] Used thumbnail fallback for '{query}'", flush=True)
+            else:
+                stats["success"] += 1
+
+            if zf:
+                try:
+                    img_name = f"{item['xl_name']}.png"
+                    img_buf_or_err.seek(0)
+                    zf.writestr(img_name, img_buf_or_err.read())
+                    img_buf_or_err.seek(0)
+                except Exception as e:
+                    print(f"[WARN] Failed to write {item['xl_name']} to ZIP: {e}")
+
             xl_img = XlImage(img_buf_or_err)
             image_names.append(item["xl_name"])
             
@@ -325,15 +450,25 @@ def export_with_images(selections, filename="logos.xlsx", progress_cb=None):
             
         row += 1
 
-    wb.save(filename)
+    if zf:
+        zf.close()
 
-    if image_names:
-        wb2 = load_workbook(filename)
-        ws2 = wb2.active
-        for img, name in zip(ws2._images, image_names):
-            img.anchor.pic.nvPicPr.cNvPr.name = name
-        wb2.save(filename)
+    if "excel" in export_formats:
+        wb.save(filename)
+        if image_names:
+            wb2 = load_workbook(filename)
+            ws2 = wb2.active
+            for img, name in zip(ws2._images, image_names):
+                img.anchor.pic.nvPicPr.cNvPr.name = name
+            wb2.save(filename)
 
+    # Print summary
+    print(f"[INFO] ── Export Summary ──", flush=True)
+    print(f"[INFO]   ✅ Success: {stats['success']}", flush=True)
+    if stats['thumb_fallback']:
+        print(f"[WARN]   ⚠️  Thumbnail fallback: {stats['thumb_fallback']}", flush=True)
+    if stats['errors']:
+        print(f"[ERROR]   ❌ Failed: {stats['errors']} ({', '.join(stats['failed_queries'])})", flush=True)
     print(f"[INFO] Excel export complete: {filename}", flush=True)
-    return filename
+    return filename, stats
 
